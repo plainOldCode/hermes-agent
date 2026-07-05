@@ -160,6 +160,19 @@ def finalize_turn(
         _cleanup_errors.append(f"cleanup_task_resources: {_cleanup_err}")
         logger.error("finalize_turn: _cleanup_task_resources failed: %s", _cleanup_err, exc_info=True)
 
+    # PRIORITY-FIRST: thinking_token_cleaner [hook-chain pos 0]
+    if final_response and not interrupted:
+        try:
+            from agent.thinking_token_cleaner import strip_thinking_tokens
+            _snippets = strip_thinking_tokens(messages)
+            if _snippets:
+                logger.info(
+                    "PRIORITY-FIRST: stripped %d thinking blocks.",
+                    len(_snippets),
+                )
+        except Exception as _e:
+            logger.debug("thinking_token_cleaner failed: %s", _e)
+
     # Persist session to both JSON log and SQLite only after private retry
     # scaffolding has been removed. Otherwise a later user "continue" turn
     # can replay assistant("(empty)") / recovery nudges and fall into the

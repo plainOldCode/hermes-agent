@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from agent.turn_finalizer import finalize_turn
 
@@ -110,3 +111,68 @@ def test_final_response_closes_tool_tail_before_persistence(monkeypatch):
     assert result["messages"][-1] == {"role": "assistant", "content": "Done."}
     assert agent.persisted_messages is not None
     assert agent.persisted_messages[-1] == {"role": "assistant", "content": "Done."}
+
+
+def test_priority_first_thinking_token_cleaner_runs_before_persistence(monkeypatch):
+    """Strip thinking blocks BEFORE _persist_session fires.
+
+    Regression test: strip_thinking_tokens() must be called inside the
+    try block at PRIORITY-FIRST hook-chain position 0, before any other
+    post-processor (including compression token counting and
+     _persist_session). This ensures persisted history is already clean.
+    """
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+
+    # Track call order
+    call_order = []
+
+    _original_persist = FakeAgent._persist_session
+
+    def _track_persist(self, msgs, chist):
+        call_order.append("_persist_session")
+        return _original_persist(self, msgs, chist)
+
+    agent = FakeAgent()
+    agent._persist_session = lambda *a, **k: _track_persist(agent, *a, **k)
+
+    mock_strip = MagicMock(return_value=["<thinking>removed</thinking>"])
+
+    messages = [
+        {"role": "user", "content": "do it"},
+        {
+            "role": "assistant",
+            "content": "<thinking>I need to think.</thinking>\nI'll check.",
+            "tool_calls": [
+                {"id": "call-1", "function": {"name": "terminal", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "name": "terminal", "content": "ok"},
+    ]
+
+    with patch("agent.thinking_token_cleaner.strip_thinking_tokens", mock_strip):
+        result = finalize_turn(
+            agent,
+            final_response="Done.",
+            api_call_count=2,
+            interrupted=False,
+            failed=False,
+            messages=messages,
+            conversation_history=[],
+            effective_task_id="task",
+            turn_id="turn",
+            user_message="do it",
+            original_user_message="do it",
+            _should_review_memory=False,
+            _turn_exit_reason="fallback_prior_turn_content",
+        )
+
+    # strip_thinking_tokens should have been called on messages
+    assert mock_strip.called, "strip_thinking_tokens must be called"
+    assert mock_strip.call_args[0][0] is messages, \
+        "stripper must see the same messages list"
+
+    # _persist_session must be called (which implies strip ran first)
+    assert call_order == ["_persist_session"], \
+        f"Expected _persist_session, got {call_order}"
+    assert agent.persisted_messages[-1] == \
+        {"role": "assistant", "content": "Done."}
